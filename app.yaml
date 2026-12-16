@@ -1,0 +1,12 @@
+id: purin_maixcam
+name: Purin Eye
+name[zh]: Purin 空间感知
+version: 0.1.0
+author: Purin
+icon: /maixapp/share/icon/icon.json
+desc: Ambient room pose & music-aware voice perception terminal for Purin.
+desc[zh]: Purin 空间姿态与抗外放音乐语音感知终端
+files:
+  - main.py
+  - src
+  - models

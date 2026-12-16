@@ -1,0 +1,48 @@
+[project]
+name = "purin-maixcam"
+version = "0.1.0"
+description = "Ambient room vision and music-resistant speech perception runtime for Purin on MaixCAM Pro."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+yamnet = [
+    "onnxruntime>=1.16",
+]
+dev = [
+    "mypy>=1.15",
+    "onnxruntime>=1.16",
+    "pillow>=10",
+    "av>=12",
+    "pytest>=8",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+purin-maixcam = "purin_maixcam.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/purin_maixcam"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["maix", "maix.*", "onnxruntime", "av"]
+ignore_missing_imports = true
