@@ -83,9 +83,9 @@ class VisionConfig:
     person_conf_threshold: float = 0.45
     enter_confirm_seconds: float = 1.5
     leave_timeout_seconds: float = 25.0
-    motion_cooldown_seconds: float = 20.0
-    heartbeat_interval_seconds: float = 180.0
-    max_span_seconds: float = 300.0
+    motion_cooldown_seconds: float = 60.0
+    heartbeat_interval_seconds: float = 3600.0
+    max_span_seconds: float = 7200.0
     max_frames_per_span: int = 4
     bbox_shift_threshold: float = 0.18
     bbox_scale_threshold: float = 0.35
@@ -137,6 +137,8 @@ class RuntimeConfig:
     device_name: str = "MaixCAM Pro"
     allow_snapshot: bool = False
     allow_listen: bool = False
+    collect_vision: bool = True
+    collect_audio: bool = True
     vision: VisionConfig = field(default_factory=VisionConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     upload: UploadConfig = field(default_factory=UploadConfig)
@@ -192,6 +194,42 @@ def save_credentials(path: Path, credentials: DeviceCredentials) -> None:
         raise
 
 
+def delete_credentials(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+def save_runtime_preferences(cfg: RuntimeConfig) -> None:
+    """Persist connector and collection switches to config.json while preserving user overrides."""
+    path = cfg.config_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw: dict[str, object] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = dict(loaded)
+        except (OSError, ValueError):
+            raw = {}
+
+    raw["allow_snapshot"] = cfg.allow_snapshot is True
+    raw["allow_listen"] = cfg.allow_listen is True
+    raw["collect_vision"] = cfg.collect_vision is True
+    raw["collect_audio"] = cfg.collect_audio is True
+
+    payload = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".cfg-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def load_credentials(path: Path) -> DeviceCredentials | None:
     if not path.is_file():
         return None
@@ -221,6 +259,12 @@ def load_runtime_config(data_dir: Path | None = None) -> RuntimeConfig:
     # Strings and integers must never grant recording permissions.
     cfg.allow_snapshot = raw.get("allow_snapshot") is True
     cfg.allow_listen = raw.get("allow_listen") is True
+    for flag_key in ("collect_vision", "collect_audio"):
+        if flag_key in raw:
+            flag_val = raw[flag_key]
+            if type(flag_val) is not bool:
+                raise ValueError(f"{flag_key} must be a boolean")
+            setattr(cfg, flag_key, flag_val)
     for section_name, target in (
         ("vision", cfg.vision),
         ("audio", cfg.audio),

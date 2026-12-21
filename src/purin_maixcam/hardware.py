@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import subprocess
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from purin_maixcam.config import AudioConfig, DisplayConfig, VisionConfig
+from purin_maixcam.ui import AppUiState, MaixCanvasRenderer
 from purin_maixcam.vision_tracker import AmbientAudioKind, PersonPose
 
 logger = logging.getLogger(__name__)
@@ -46,29 +48,28 @@ class HudStatus:
 
 
 class MaixVisionHardware:
-    """MaixCAM Pro camera + NPU YOLOv8-Pose / YOLOv8n driver with lazy JPEG encoding."""
+    """MaixCAM Pro camera + NPU YOLOv8-Pose / YOLOv8n driver with lazy opening & JPEG encoding."""
 
-    def __init__(self, config: VisionConfig) -> None:
-        from maix import nn
-
+    def __init__(
+        self,
+        config: VisionConfig,
+        *,
+        open_camera: bool = True,
+        load_detector: bool = True,
+    ) -> None:
         self.config = config
         self._cam: Any = None
-        self.open()
         self._detector: Any = None
+        self._detector_attempted = False
         self._is_pose_model = False
+        if open_camera:
+            self.open()
+        if load_detector:
+            self.ensure_detector()
 
-        for candidate in config.pose_model_paths:
-            if Path(candidate).is_file():
-                try:
-                    self._detector = nn.YOLOv8(model=candidate, dual_buff=False)
-                    self._is_pose_model = "pose" in Path(candidate).name.lower()
-                    logger.info("Loaded MaixCAM NPU model: %s", candidate)
-                    break
-                except Exception as exc:
-                    logger.warning("Failed to load model %s: %s", candidate, exc)
-
-        if self._detector is None:
-            logger.error("No working person detector. Passive sensing disabled.")
+    @property
+    def camera_open(self) -> bool:
+        return self._cam is not None
 
     @property
     def detector_ready(self) -> bool:
@@ -80,7 +81,31 @@ class MaixVisionHardware:
         if self._cam is None:
             self._cam = camera.Camera(self.config.camera_width, self.config.camera_height)
 
+    def ensure_detector(self) -> bool:
+        if self._detector is not None:
+            return True
+        if self._detector_attempted:
+            return False
+        self._detector_attempted = True
+        from maix import nn
+
+        for candidate in self.config.pose_model_paths:
+            if Path(candidate).is_file():
+                try:
+                    self._detector = nn.YOLOv8(model=candidate, dual_buff=False)
+                    self._is_pose_model = "pose" in Path(candidate).name.lower()
+                    logger.info("Loaded MaixCAM NPU model: %s", candidate)
+                    break
+                except Exception as exc:
+                    logger.warning("Failed to load model %s: %s", candidate, exc)
+
+        if self._detector is None:
+            logger.error("No working person detector. Passive sensing disabled.")
+        return self._detector is not None
+
     def read_raw_frame(self) -> Any:
+        if self._cam is None:
+            return None
         return self._cam.read()
 
     def scan_qrcode(self, frame: Any) -> str | None:
@@ -148,10 +173,29 @@ class MaixVisionHardware:
 
         return poses, encode_jpeg
 
-    def close(self) -> None:
-        if hasattr(self._cam, "close"):
-            self._cam.close()
-        self._cam = None
+    def close(self, hud: MaixTouchHud | None = None) -> None:
+        if self._cam is None:
+            return
+        # MaixPy's Camera.close() deinitializes the shared CVI MMF VB pool, invalidating any open
+        # Display channel. Close Display & NPU handles first, release Camera, then recreate Display.
+        if hud is not None:
+            hud.prepare_mmf_reset()
+        self._detector = None
+        self._detector_attempted = False
+        cam, self._cam = self._cam, None
+        try:
+            if hasattr(cam, "close"):
+                cam.close()
+        finally:
+            del cam
+            gc.collect()
+            if hud is not None:
+                hud.restore_after_mmf_reset()
+
+    def close_all(self) -> None:
+        self.close(None)
+        self._detector = None
+        self._detector_attempted = False
 
 
 class MaixAudioCapture:
@@ -267,7 +311,9 @@ class MaixTouchHud:
         self._disp: Any = None
         self._ts: Any = None
         self._image_mod: Any = None
+        self._renderer: MaixCanvasRenderer | None = None
         self._awake = True
+        self._awake_backlight = 70
         self._last_touch_mono = time.monotonic()
         self._was_pressed = False
 
@@ -278,6 +324,14 @@ class MaixTouchHud:
 
             self._disp = display.Display()
             self._image_mod = image
+            self._renderer = MaixCanvasRenderer(image)
+            if hasattr(self._disp, "get_backlight"):
+                try:
+                    cur = int(self._disp.get_backlight())
+                    if cur > 10:
+                        self._awake_backlight = cur
+                except Exception:
+                    pass
             try:
                 self._ts = touchscreen.TouchScreen()
             except Exception:
@@ -285,6 +339,95 @@ class MaixTouchHud:
         except Exception as exc:
             logger.warning("MaixCAM display unavailable: %s", exc)
             self._disp = None
+            self._renderer = None
+
+    @property
+    def width(self) -> int:
+        return int(self._disp.width()) if self._disp is not None else 640
+
+    @property
+    def height(self) -> int:
+        return int(self._disp.height()) if self._disp is not None else 480
+
+    @property
+    def awake(self) -> bool:
+        return self._awake
+
+    def prepare_mmf_reset(self) -> None:
+        """Close VO handle before Camera.close() tears down the shared CVI MMF VB pool."""
+        if self._disp is not None:
+            disp, self._disp = self._disp, None
+            try:
+                if hasattr(disp, "close"):
+                    disp.close()
+            except Exception:
+                pass
+            del disp
+
+    def restore_after_mmf_reset(self) -> None:
+        """Recreate Display() constructor so _mmf_init reallocates the VO VB pool."""
+        if not self.config.enabled or not is_maixpy_available() or self._disp is not None:
+            return
+        try:
+            from maix import display
+
+            self._disp = display.Display()
+            if not self._awake:
+                self._set_backlight(False)
+        except Exception as exc:
+            logger.warning("Failed to restore MaixCAM display after camera close: %s", exc)
+            self._disp = None
+
+    def wake_screen(self) -> None:
+        self._last_touch_mono = time.monotonic()
+        if not self._awake:
+            self._set_backlight(True)
+
+    def sleep_screen(self) -> None:
+        self._set_backlight(False)
+
+    def read_tap(self, *, allow_auto_dim: bool) -> tuple[int, int] | None:
+        """Return (x, y) on touch press edge; consume wake tap when dimmed."""
+        if self._disp is None:
+            return None
+        now = time.monotonic()
+        tap: tuple[int, int] | None = None
+        if self._ts is not None:
+            try:
+                x, y, pressed = self._ts.read()
+            except Exception:
+                pressed = False
+                x = y = 0
+            if pressed and not self._was_pressed:
+                self._last_touch_mono = now
+                if not self._awake:
+                    self._set_backlight(True)
+                else:
+                    tap = (int(x), int(y))
+            self._was_pressed = bool(pressed)
+
+        if (
+            allow_auto_dim
+            and self._awake
+            and self.config.auto_dim_seconds > 0
+            and now - self._last_touch_mono >= self.config.auto_dim_seconds
+        ):
+            self._set_backlight(False)
+        return tap
+
+    def render_ui(
+        self,
+        state: AppUiState,
+        frame: Any = None,
+        *,
+        force_wake: bool = False,
+    ) -> None:
+        if force_wake:
+            self.wake_screen()
+        if self._disp is None or self._renderer is None or not self._awake:
+            return
+        canvas = self._renderer.render(state, self.width, self.height, frame)
+        self._disp.show(canvas)
 
     def poll_touch(self, status: HudStatus) -> None:
         """Handle touch events: wake dimmed screen, toggle privacy pause, or manual dim."""
@@ -323,7 +466,7 @@ class MaixTouchHud:
         self._awake = awake
         if self._disp is not None and hasattr(self._disp, "set_backlight"):
             try:
-                self._disp.set_backlight(70 if awake else 0)
+                self._disp.set_backlight(self._awake_backlight if awake else 0)
             except Exception:
                 pass
 
@@ -416,3 +559,4 @@ class MaixTouchHud:
 
     def close(self) -> None:
         self._set_backlight(True)
+        self.prepare_mmf_reset()

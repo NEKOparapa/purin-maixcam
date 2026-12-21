@@ -57,6 +57,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "data_dir": str(cfg.data_dir),
         "pending_spool_items": spool_items,
         "quarantined": sum(1 for _ in current.glob("*.rejected.json")) if current else 0,
+        "collect_vision": cfg.collect_vision,
+        "collect_audio": cfg.collect_audio and cfg.audio.enabled,
         "snapshot_allowed": cfg.allow_snapshot,
         "listen_allowed": cfg.allow_listen and cfg.audio.enabled,
         "yamnet_model": str(yamnet) if yamnet else None,
@@ -122,7 +124,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    # MaixCAM's touchscreen launcher_daemon invokes `python3 -u main.py ""`.
+    cleaned_argv = [] if all(arg == "" for arg in raw_argv) else raw_argv
+    args = parser.parse_args(cleaned_argv)
     _configure_logging(bool(args.verbose))
 
     cmd = args.command or "run"

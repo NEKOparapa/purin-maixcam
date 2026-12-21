@@ -42,6 +42,8 @@ class LiveCapture:
         self.audio_available = False
         self._has_frame = False
         self._detector_ready = False
+        self._expect_vision = True
+        self._expect_audio = True
         self._notice = ""
         self._notice_until = 0.0
         # Wait for an authenticated heartbeat before opening the microphone.
@@ -75,12 +77,26 @@ class LiveCapture:
                 self._detector_ready = detector_ready
                 self._changed.set()
 
+    def set_expected_sensors(self, *, vision: bool, audio: bool) -> None:
+        with self._condition:
+            if (vision, audio) != (self._expect_vision, self._expect_audio):
+                self._expect_vision = vision
+                self._expect_audio = audio
+                self._changed.set()
+
+    def notify_changed(self) -> None:
+        self._changed.set()
+
     def _state(self) -> str:
-        if self._paused:
+        if self._paused or (not self._expect_vision and not self._expect_audio):
             return "paused"
-        if not self._has_frame or not self._detector_ready:
+        if self._expect_vision and (not self._has_frame or not self._detector_ready):
             return "vision_error"
-        if self.config.audio.enabled and not self.uploader.audio_disabled.is_set():
+        if (
+            self._expect_audio
+            and self.config.audio.enabled
+            and not self.uploader.audio_disabled.is_set()
+        ):
             if not self.audio_available:
                 return "audio_error"
         return "active"

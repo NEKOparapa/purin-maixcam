@@ -127,3 +127,83 @@ def test_presence_tracker_keyframes_and_departure() -> None:
         <= span.frames[-1].occurred_at
         <= span.ended_at
     )
+
+
+def test_default_one_hour_heartbeat_and_one_minute_motion_cooldown() -> None:
+    cfg = VisionConfig()
+    assert cfg.motion_cooldown_seconds == 60.0
+    assert cfg.heartbeat_interval_seconds == 3600.0
+    assert cfg.max_span_seconds == 7200.0
+
+    tracker = PresenceTracker(cfg, device_name="书房 MaixCAM")
+    t0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=UTC)
+    shots = 0
+
+    def fake_jpeg() -> bytes:
+        nonlocal shots
+        shots += 1
+        return f"shot-{shots}".encode()
+
+    # Enter at t=0..2s -> 1st photo ("进场")
+    tracker.observe([_pose()], now_mono=0.0, now_at=t0, encode_jpeg=fake_jpeg)
+    tracker.observe(
+        [_pose()], now_mono=2.0, now_at=t0 + timedelta(seconds=2), encode_jpeg=fake_jpeg
+    )
+    assert shots == 1
+
+    # Posture change at t=35s (<60s cooldown) -> must NOT capture
+    tracker.observe(
+        [_pose(wrist_y=0.20)],
+        now_mono=35.0,
+        now_at=t0 + timedelta(seconds=35),
+        encode_jpeg=fake_jpeg,
+    )
+    assert shots == 1
+
+    # Capture 5 more motion changes (>4 frames total) -> must NOT upload early on 4 frames!
+    for idx, sec in enumerate((65.0, 130.0, 200.0, 900.0, 2400.0)):
+        cx = 0.25 if idx % 2 == 0 else 0.75
+        early = tracker.observe(
+            [_pose(cx=cx)],
+            now_mono=sec,
+            now_at=t0 + timedelta(seconds=sec),
+            encode_jpeg=fake_jpeg,
+        )
+        assert early is None
+
+    # 1h stillness after t=2400s -> captures 1h heartbeat at t=6000s, still same 2h span!
+    assert (
+        tracker.observe(
+            [_pose(cx=0.25)],
+            now_mono=6000.0,
+            now_at=t0 + timedelta(seconds=6000),
+            encode_jpeg=fake_jpeg,
+        )
+        is None
+    )
+
+    # Only when full 2 hours (7200s) since span start is reached does it roll over and emit
+    span1 = tracker.observe(
+        [_pose(cx=0.25)],
+        now_mono=7201.0,
+        now_at=t0 + timedelta(seconds=7201),
+        encode_jpeg=fake_jpeg,
+    )
+    assert span1 is not None
+    assert len(span1.frames) == 4
+    assert span1.frames[0].trigger == "进场"
+    assert span1.frames[-1].trigger == "定时观察"
+    shots_at_rollover = shots
+
+    # Next frame 2 seconds later must NOT take a duplicate "进场" photo
+    assert (
+        tracker.observe(
+            [_pose(cx=0.25)],
+            now_mono=7203.0,
+            now_at=t0 + timedelta(seconds=7203),
+            encode_jpeg=fake_jpeg,
+        )
+        is None
+    )
+    assert shots == shots_at_rollover
+

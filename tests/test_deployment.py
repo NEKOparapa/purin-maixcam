@@ -18,3 +18,13 @@ def test_register_preserves_existing_apps_and_is_idempotent(tmp_path: Path) -> N
     assert "[other]\nname=Other" in result
     assert result.count("[purin_maixcam]") == 1 and "name=Old" not in result
     assert "exec=main.py" in result and "name[zh]=Purin 空间感知" in result
+
+
+def test_cli_ignores_empty_arg_from_maixcam_launcher(monkeypatch: object) -> None:
+    import purin_maixcam.cli as cli
+
+    called: list[object] = []
+    monkeypatch.setattr(cli, "run_daemon", lambda cfg: (called.append(cfg), 0)[1])  # type: ignore[attr-defined]
+    assert cli.main([""]) == 0
+    assert len(called) == 1
+

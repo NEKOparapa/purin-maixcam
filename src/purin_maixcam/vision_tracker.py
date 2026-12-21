@@ -94,6 +94,30 @@ def compare_person_state(
     return None
 
 
+def _append_representative_frame(
+    frames: list[CapturedKeyframe],
+    new_frame: CapturedKeyframe,
+    max_frames: int,
+) -> None:
+    """Append a keyframe and evenly thin the densest intermediate frame if over budget."""
+    budget = max(1, max_frames)
+    if budget == 1:
+        frames[:] = [new_frame]
+        return
+    frames.append(new_frame)
+    while len(frames) > budget:
+        if len(frames) <= 2:
+            frames.pop(0)
+            continue
+        drop_idx = min(
+            range(1, len(frames) - 1),
+            key=lambda i: (
+                frames[i + 1].occurred_at - frames[i - 1].occurred_at
+            ).total_seconds(),
+        )
+        frames.pop(drop_idx)
+
+
 @dataclass
 class _ActiveSpan:
     span_id: str
@@ -252,7 +276,34 @@ class PresenceTracker:
             active.last_motion_pose = person
             active.last_motion_mono = now_mono
 
-        # Determine whether to capture a new keyframe
+        # Roll over ONLY when the full span duration (default 2h) expires, never on frame count
+        span_elapsed = now_mono - active.started_mono
+        if span_elapsed >= self.config.max_span_seconds:
+            finished = self._finalize(active, ended_at=clamped_at, ambient=ambient_audio)
+            rollover_trigger = (
+                compare_person_state(active.anchor_pose, person, self.config)
+                if now_mono - active.last_keyframe_mono >= self.config.motion_cooldown_seconds
+                else None
+            ) or "定时观察"
+            rollover_frame = CapturedKeyframe(
+                occurred_at=clamped_at,
+                trigger=rollover_trigger,
+                jpeg_bytes=encode_jpeg(),
+            )
+            self._active = _ActiveSpan(
+                span_id=f"camspan-{uuid.uuid4().hex[:20]}",
+                started_at=clamped_at,
+                started_mono=now_mono,
+                last_seen_at=clamped_at,
+                last_seen_mono=now_mono,
+                anchor_pose=person,
+                last_motion_pose=person,
+                last_motion_mono=now_mono,
+                last_keyframe_mono=now_mono,
+                frames=[rollover_frame],
+            )
+            return finished
+
         trigger: str | None = None
         if now_mono - active.last_keyframe_mono >= self.config.motion_cooldown_seconds:
             trigger = compare_person_state(active.anchor_pose, person, self.config)
@@ -262,30 +313,18 @@ class PresenceTracker:
         ):
             trigger = "定时观察"
 
-        if trigger is not None and len(active.frames) < self.config.max_frames_per_span:
-            active.frames.append(
+        if trigger is not None:
+            _append_representative_frame(
+                active.frames,
                 CapturedKeyframe(
                     occurred_at=clamped_at,
                     trigger=trigger,
                     jpeg_bytes=encode_jpeg(),
-                )
+                ),
+                self.config.max_frames_per_span,
             )
             active.anchor_pose = person
             active.last_keyframe_mono = now_mono
-
-        # Roll over active span when duration reaches max_span_seconds or frame budget is full
-        span_elapsed = now_mono - active.started_mono
-        frames_full = (
-            len(active.frames) >= self.config.max_frames_per_span
-            and now_mono - active.last_keyframe_mono >= self.config.motion_cooldown_seconds
-        )
-        if span_elapsed >= self.config.max_span_seconds or frames_full:
-            self._active = None
-            # Pre-seed candidate so continuous presence seamlessly begins the next span
-            self._candidate_start_mono = now_mono
-            self._candidate_start_at = clamped_at
-            self._candidate_last_mono = now_mono
-            return self._finalize(active, ended_at=clamped_at, ambient=ambient_audio)
 
         return None
 
